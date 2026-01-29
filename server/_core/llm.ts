@@ -1,314 +1,373 @@
 import { ENV } from "./env";
 
+// Type definitions
 export type Role = "system" | "user" | "assistant" | "tool" | "function";
 
-export type TextContent = {
+export interface TextContent {
   type: "text";
   text: string;
-};
+}
 
-export type ImageContent = {
+export interface ImageContent {
   type: "image_url";
   image_url: {
     url: string;
     detail?: "auto" | "low" | "high";
   };
-};
+}
 
-export type FileContent = {
-  type: "file_url";
-  file_url: {
+export interface FileContent {
+  type: "file";
+  file: {
     url: string;
-    mime_type?: "audio/mpeg" | "audio/wav" | "application/pdf" | "audio/mp4" | "video/mp4";
+    mime_type?: string;
   };
-};
+}
 
 export type MessageContent = string | TextContent | ImageContent | FileContent;
 
-export type Message = {
+export interface Message {
   role: Role;
-  content: MessageContent | MessageContent[];
+  content: string | MessageContent[];
   name?: string;
   tool_call_id?: string;
-};
+}
 
-export type Tool = {
+export interface Tool {
   type: "function";
   function: {
     name: string;
     description?: string;
     parameters?: Record<string, unknown>;
   };
-};
+}
 
-export type ToolChoicePrimitive = "none" | "auto" | "required";
-export type ToolChoiceByName = { name: string };
-export type ToolChoiceExplicit = {
-  type: "function";
-  function: {
+export type ToolChoice =
+  | "none"
+  | "auto"
+  | "required"
+  | { type: "function"; function: { name: string } };
+
+export interface ResponseFormat {
+  type: "text" | "json_object" | "json_schema";
+  json_schema?: {
     name: string;
+    strict?: boolean;
+    schema: Record<string, unknown>;
   };
-};
+}
 
-export type ToolChoice = ToolChoicePrimitive | ToolChoiceByName | ToolChoiceExplicit;
-
-export type InvokeParams = {
+export interface InvokeParams {
   messages: Message[];
+  model?: string;
+  maxTokens?: number;
+  temperature?: number;
   tools?: Tool[];
   toolChoice?: ToolChoice;
-  tool_choice?: ToolChoice;
-  maxTokens?: number;
-  max_tokens?: number;
-  outputSchema?: OutputSchema;
-  output_schema?: OutputSchema;
   responseFormat?: ResponseFormat;
-  response_format?: ResponseFormat;
-};
+}
 
-export type ToolCall = {
-  id: string;
-  type: "function";
-  function: {
-    name: string;
-    arguments: string;
+export interface Choice {
+  index: number;
+  message: {
+    role: string;
+    content: string | null;
+    tool_calls?: Array<{
+      id: string;
+      type: "function";
+      function: {
+        name: string;
+        arguments: string;
+      };
+    }>;
   };
-};
+  finish_reason: string;
+}
 
-export type InvokeResult = {
+export interface InvokeResult {
   id: string;
+  object: string;
   created: number;
   model: string;
-  choices: Array<{
-    index: number;
-    message: {
-      role: Role;
-      content: string | Array<TextContent | ImageContent | FileContent>;
-      tool_calls?: ToolCall[];
-    };
-    finish_reason: string | null;
-  }>;
-  usage?: {
+  choices: Choice[];
+  usage: {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
   };
-};
+}
 
-export type JsonSchema = {
-  name: string;
-  schema: Record<string, unknown>;
-  strict?: boolean;
-};
-
-export type OutputSchema = JsonSchema;
-
-export type ResponseFormat =
-  | { type: "text" }
-  | { type: "json_object" }
-  | { type: "json_schema"; json_schema: JsonSchema };
-
-const ensureArray = (value: MessageContent | MessageContent[]): MessageContent[] =>
-  Array.isArray(value) ? value : [value];
-
-const normalizeContentPart = (part: MessageContent): TextContent | ImageContent | FileContent => {
-  if (typeof part === "string") {
-    return { type: "text", text: part };
+// Normalization helpers
+function normalizeContent(content: string | MessageContent[]): string | MessageContent[] {
+  if (typeof content === "string") {
+    return content;
   }
 
-  if (part.type === "text") {
-    return part;
-  }
-
-  if (part.type === "image_url") {
-    return part;
-  }
-
-  if (part.type === "file_url") {
-    return part;
-  }
-
-  throw new Error("Unsupported message content part");
-};
-
-const normalizeMessage = (message: Message) => {
-  const { role, name, tool_call_id } = message;
-
-  if (role === "tool" || role === "function") {
-    const content = ensureArray(message.content)
-      .map((part) => (typeof part === "string" ? part : JSON.stringify(part)))
-      .join("\n");
-
-    return {
-      role,
-      name,
-      tool_call_id,
-      content,
-    };
-  }
-
-  const contentParts = ensureArray(message.content).map(normalizeContentPart);
+  // Convert array to normalized format
+  const normalized = content.map((item) => {
+    if (typeof item === "string") {
+      return { type: "text" as const, text: item };
+    }
+    return item;
+  });
 
   // If there's only text content, collapse to a single string for compatibility
-  if (contentParts.length === 1 && contentParts[0].type === "text") {
-    return {
-      role,
-      name,
-      content: contentParts[0].text,
-    };
+  if (normalized.length === 1 && normalized[0].type === "text") {
+    return (normalized[0] as TextContent).text;
   }
 
-  return {
-    role,
-    name,
-    content: contentParts,
-  };
-};
+  return normalized;
+}
 
-const normalizeToolChoice = (
-  toolChoice: ToolChoice | undefined,
-  tools: Tool[] | undefined,
-): "none" | "auto" | ToolChoiceExplicit | undefined => {
+function normalizeMessage(message: Message): Message {
+  const normalized: Message = {
+    role: message.role,
+    content: normalizeContent(
+      typeof message.content === "string" ? message.content : message.content
+    ),
+  };
+
+  if (message.name) {
+    normalized.name = message.name;
+  }
+
+  if (message.tool_call_id) {
+    normalized.tool_call_id = message.tool_call_id;
+  }
+
+  // For tool/function messages, join content as string
+  if ((message.role === "tool" || message.role === "function") && Array.isArray(normalized.content)) {
+    normalized.content = normalized.content
+      .filter((c): c is TextContent => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+  }
+
+  return normalized;
+}
+
+function normalizeToolChoice(toolChoice: ToolChoice | undefined, tools?: Tool[]): ToolChoice | undefined {
   if (!toolChoice) return undefined;
 
-  if (toolChoice === "none" || toolChoice === "auto") {
-    return toolChoice;
-  }
-
   if (toolChoice === "required") {
+    // "required" mode needs at least one tool
     if (!tools || tools.length === 0) {
-      throw new Error("tool_choice 'required' was provided but no tools were configured");
+      throw new Error("Tool choice 'required' specified but no tools provided");
     }
-
-    if (tools.length > 1) {
-      throw new Error(
-        "tool_choice 'required' needs a single tool or specify the tool name explicitly",
-      );
+    // If only one tool, be explicit
+    if (tools.length === 1) {
+      return {
+        type: "function",
+        function: { name: tools[0].function.name },
+      };
     }
-
-    return {
-      type: "function",
-      function: { name: tools[0].function.name },
-    };
-  }
-
-  if ("name" in toolChoice) {
-    return {
-      type: "function",
-      function: { name: toolChoice.name },
-    };
   }
 
   return toolChoice;
-};
+}
 
-const resolveApiUrl = () =>
-  ENV.forgeApiUrl && ENV.forgeApiUrl.trim().length > 0
-    ? `${ENV.forgeApiUrl.replace(/\/$/, "")}/v1/chat/completions`
-    : "https://forge.manus.im/v1/chat/completions";
+function normalizeResponseFormat(format: ResponseFormat | undefined): ResponseFormat | undefined {
+  if (!format) return undefined;
 
-const assertApiKey = () => {
-  if (!ENV.forgeApiKey) {
-    throw new Error("OPENAI_API_KEY is not configured");
-  }
-};
-
-const normalizeResponseFormat = ({
-  responseFormat,
-  response_format,
-  outputSchema,
-  output_schema,
-}: {
-  responseFormat?: ResponseFormat;
-  response_format?: ResponseFormat;
-  outputSchema?: OutputSchema;
-  output_schema?: OutputSchema;
-}):
-  | { type: "json_schema"; json_schema: JsonSchema }
-  | { type: "text" }
-  | { type: "json_object" }
-  | undefined => {
-  const explicitFormat = responseFormat || response_format;
-  if (explicitFormat) {
-    if (explicitFormat.type === "json_schema" && !explicitFormat.json_schema?.schema) {
-      throw new Error("responseFormat json_schema requires a defined schema object");
-    }
-    return explicitFormat;
+  if (format.type === "json_schema" && format.json_schema) {
+    return {
+      type: "json_schema",
+      json_schema: {
+        name: format.json_schema.name,
+        strict: format.json_schema.strict ?? false,
+        schema: format.json_schema.schema,
+      },
+    };
   }
 
-  const schema = outputSchema || output_schema;
-  if (!schema) return undefined;
+  return format;
+}
 
-  if (!schema.name || !schema.schema) {
-    throw new Error("outputSchema requires both name and schema");
+// Retry configuration
+const DEFAULT_MAX_RETRIES = 3;
+const INITIAL_RETRY_DELAY_MS = 1000;
+const MAX_RETRY_DELAY_MS = 30000;
+
+// Exponential backoff with jitter
+function getRetryDelay(attempt: number): number {
+  const exponentialDelay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
+  const cappedDelay = Math.min(exponentialDelay, MAX_RETRY_DELAY_MS);
+  // Add jitter (0-25% of delay)
+  const jitter = cappedDelay * 0.25 * Math.random();
+  return cappedDelay + jitter;
+}
+
+// Check if error is retryable
+function isRetryableError(error: unknown): boolean {
+  if (error instanceof Error) {
+    const message = error.message.toLowerCase();
+    // Retry on network errors, rate limits, and temporary server errors
+    return (
+      message.includes("network") ||
+      message.includes("timeout") ||
+      message.includes("econnreset") ||
+      message.includes("rate limit") ||
+      message.includes("429") ||
+      message.includes("500") ||
+      message.includes("502") ||
+      message.includes("503") ||
+      message.includes("504")
+    );
   }
+  return false;
+}
 
-  return {
-    type: "json_schema",
-    json_schema: {
-      name: schema.name,
-      schema: schema.schema,
-      ...(typeof schema.strict === "boolean" ? { strict: schema.strict } : {}),
-    },
-  };
-};
+// Sleep utility
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
+// Main LLM invocation function
 export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
-  assertApiKey();
+  const apiUrl = ENV.forgeApiUrl || "https://forge.manus.im/v1/chat/completions";
+  const apiKey = ENV.forgeApiKey;
 
-  const {
-    messages,
-    tools,
-    toolChoice,
-    tool_choice,
-    outputSchema,
-    output_schema,
-    responseFormat,
-    response_format,
-  } = params;
+  if (!apiKey) {
+    throw new Error("BUILT_IN_FORGE_API_KEY is not configured");
+  }
+
+  const normalizedMessages = params.messages.map(normalizeMessage);
+  const normalizedToolChoice = normalizeToolChoice(params.toolChoice, params.tools);
+  const normalizedResponseFormat = normalizeResponseFormat(params.responseFormat);
 
   const payload: Record<string, unknown> = {
-    model: "gemini-2.5-flash",
-    messages: messages.map(normalizeMessage),
+    model: params.model || "gemini-2.5-flash",
+    messages: normalizedMessages,
+    max_tokens: params.maxTokens || 32768,
   };
 
-  if (tools && tools.length > 0) {
-    payload.tools = tools;
+  if (params.temperature !== undefined) {
+    payload.temperature = params.temperature;
   }
 
-  const normalizedToolChoice = normalizeToolChoice(toolChoice || tool_choice, tools);
+  if (params.tools && params.tools.length > 0) {
+    payload.tools = params.tools;
+  }
+
   if (normalizedToolChoice) {
     payload.tool_choice = normalizedToolChoice;
   }
-
-  payload.max_tokens = 32768;
-  payload.thinking = {
-    budget_tokens: 128,
-  };
-
-  const normalizedResponseFormat = normalizeResponseFormat({
-    responseFormat,
-    response_format,
-    outputSchema,
-    output_schema,
-  });
 
   if (normalizedResponseFormat) {
     payload.response_format = normalizedResponseFormat;
   }
 
-  const response = await fetch(resolveApiUrl(), {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${ENV.forgeApiKey}`,
-    },
-    body: JSON.stringify(payload),
-  });
+  // Add thinking budget for extended reasoning
+  payload.thinking = {
+    type: "enabled",
+    budget_tokens: 128,
+  };
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`LLM invoke failed: ${response.status} ${response.statusText} – ${errorText}`);
+  return invokeLLMWithRetry(apiUrl, apiKey, payload, DEFAULT_MAX_RETRIES);
+}
+
+async function invokeLLMWithRetry(
+  apiUrl: string,
+  apiKey: string,
+  payload: Record<string, unknown>,
+  maxRetries: number
+): Promise<InvokeResult> {
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const response = await fetch(apiUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        const error = new Error(`LLM API error (${response.status}): ${errorText}`);
+
+        // Check if we should retry
+        if (attempt < maxRetries && (response.status >= 500 || response.status === 429)) {
+          console.warn(`[LLM] Attempt ${attempt + 1} failed, retrying...`, error.message);
+          lastError = error;
+          await sleep(getRetryDelay(attempt));
+          continue;
+        }
+
+        throw error;
+      }
+
+      const result: InvokeResult = await response.json();
+      return result;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+
+      // Check if we should retry
+      if (attempt < maxRetries && isRetryableError(error)) {
+        console.warn(`[LLM] Attempt ${attempt + 1} failed, retrying...`, lastError.message);
+        await sleep(getRetryDelay(attempt));
+        continue;
+      }
+
+      throw lastError;
+    }
   }
 
-  return (await response.json()) as InvokeResult;
+  throw lastError || new Error("Max retries exceeded");
+}
+
+// Convenience function for simple text completion
+export async function generateText(
+  systemPrompt: string,
+  userMessage: string,
+  options?: Partial<InvokeParams>
+): Promise<string> {
+  const result = await invokeLLM({
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userMessage },
+    ],
+    ...options,
+  });
+
+  const content = result.choices[0]?.message?.content;
+  if (!content) {
+    throw new Error("No content in LLM response");
+  }
+
+  return content;
+}
+
+// Convenience function for JSON completion
+export async function generateJSON<T>(
+  systemPrompt: string,
+  userMessage: string,
+  schema: Record<string, unknown>,
+  options?: Partial<InvokeParams>
+): Promise<T> {
+  const result = await invokeLLM({
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userMessage },
+    ],
+    responseFormat: {
+      type: "json_schema",
+      json_schema: {
+        name: "response",
+        strict: true,
+        schema,
+      },
+    },
+    ...options,
+  });
+
+  const content = result.choices[0]?.message?.content;
+  if (!content) {
+    throw new Error("No content in LLM response");
+  }
+
+  return JSON.parse(content) as T;
 }

@@ -1,174 +1,212 @@
-import { COOKIE_NAME, ONE_YEAR_MS } from "../../shared/const.js";
 import type { Express, Request, Response } from "express";
-import { getUserByOpenId, upsertUser } from "../db";
-import { getSessionCookieOptions } from "./cookies";
-import { sdk } from "./sdk";
+import { ENV } from "./env";
+import { upsertUser, getUserByOpenId } from "../db";
+import type { InsertUser } from "../../drizzle/schema";
 
+// Session configuration - security-conscious defaults
+const SESSION_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (not 1 year!)
+const REFRESH_THRESHOLD_MS = 24 * 60 * 60 * 1000; // Refresh if < 1 day left
+const COOKIE_NAME = "yab_session";
+
+interface TokenResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  refresh_token?: string;
+  id_token?: string;
+}
+
+interface UserInfo {
+  sub: string;
+  name?: string;
+  email?: string;
+  picture?: string;
+}
+
+// Utility functions
 function getQueryParam(req: Request, key: string): string | undefined {
   const value = req.query[key];
   return typeof value === "string" ? value : undefined;
 }
 
-async function syncUser(userInfo: {
-  openId?: string | null;
-  name?: string | null;
-  email?: string | null;
-  loginMethod?: string | null;
-  platform?: string | null;
-}) {
-  if (!userInfo.openId) {
-    throw new Error("openId missing from user info");
-  }
-
-  const lastSignedIn = new Date();
-  await upsertUser({
-    openId: userInfo.openId,
-    name: userInfo.name || null,
-    email: userInfo.email ?? null,
-    loginMethod: userInfo.loginMethod ?? userInfo.platform ?? null,
-    lastSignedIn,
-  });
-  const saved = await getUserByOpenId(userInfo.openId);
-  return (
-    saved ?? {
-      openId: userInfo.openId,
-      name: userInfo.name,
-      email: userInfo.email,
-      loginMethod: userInfo.loginMethod ?? null,
-      lastSignedIn,
-    }
-  );
-}
-
-function buildUserResponse(
-  user:
-    | Awaited<ReturnType<typeof getUserByOpenId>>
-    | {
-        openId: string;
-        name?: string | null;
-        email?: string | null;
-        loginMethod?: string | null;
-        lastSignedIn?: Date | null;
-      },
-) {
+function buildCookieOptions(maxAge: number = SESSION_EXPIRY_MS) {
   return {
-    id: (user as any)?.id ?? null,
-    openId: user?.openId ?? null,
-    name: user?.name ?? null,
-    email: user?.email ?? null,
-    loginMethod: user?.loginMethod ?? null,
-    lastSignedIn: (user?.lastSignedIn ?? new Date()).toISOString(),
+    httpOnly: true,
+    secure: ENV.isProduction,
+    sameSite: ENV.isProduction ? ("strict" as const) : ("lax" as const),
+    maxAge,
+    path: "/",
   };
 }
 
-export function registerOAuthRoutes(app: Express) {
-  app.get("/api/oauth/callback", async (req: Request, res: Response) => {
-    const code = getQueryParam(req, "code");
-    const state = getQueryParam(req, "state");
+async function syncUser(userInfo: UserInfo): Promise<InsertUser & { id?: number }> {
+  const userData: InsertUser = {
+    openId: userInfo.sub,
+    name: userInfo.name ?? null,
+    email: userInfo.email ?? null,
+    lastSignedIn: new Date(),
+  };
 
-    if (!code || !state) {
-      res.status(400).json({ error: "code and state are required" });
-      return;
-    }
+  await upsertUser(userData);
+  const user = await getUserByOpenId(userInfo.sub);
 
-    try {
-      const tokenResponse = await sdk.exchangeCodeForToken(code, state);
-      const userInfo = await sdk.getUserInfo(tokenResponse.accessToken);
-      await syncUser(userInfo);
-      const sessionToken = await sdk.createSessionToken(userInfo.openId!, {
-        name: userInfo.name || "",
-        expiresInMs: ONE_YEAR_MS,
-      });
+  return user ?? userData;
+}
 
-      const cookieOptions = getSessionCookieOptions(req);
-      res.cookie(COOKIE_NAME, sessionToken, { ...cookieOptions, maxAge: ONE_YEAR_MS });
+function buildUserResponse(user: InsertUser & { id?: number }) {
+  return {
+    id: user.id,
+    openId: user.openId,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+  };
+}
 
-      // Redirect to the frontend URL (Expo web on port 8081)
-      // Cookie is set with parent domain so it works across both 3000 and 8081 subdomains
-      const frontendUrl =
-        process.env.EXPO_WEB_PREVIEW_URL ||
-        process.env.EXPO_PACKAGER_PROXY_URL ||
-        "http://localhost:8081";
-      res.redirect(302, frontendUrl);
-    } catch (error) {
-      console.error("[OAuth] Callback failed", error);
-      res.status(500).json({ error: "OAuth callback failed" });
-    }
+async function exchangeCodeForTokens(code: string, redirectUri: string): Promise<TokenResponse> {
+  const response = await fetch(`${ENV.oAuthServerUrl}/oauth/token`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: redirectUri,
+      client_id: ENV.appId,
+    }),
   });
 
-  app.get("/api/oauth/mobile", async (req: Request, res: Response) => {
-    const code = getQueryParam(req, "code");
-    const state = getQueryParam(req, "state");
+  if (!response.ok) {
+    const error = await response.text();
+    throw new Error(`Token exchange failed: ${error}`);
+  }
 
-    if (!code || !state) {
-      res.status(400).json({ error: "code and state are required" });
-      return;
-    }
+  return response.json();
+}
 
+async function getUserInfo(accessToken: string): Promise<UserInfo> {
+  const response = await fetch(`${ENV.oAuthServerUrl}/oauth/userinfo`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error("Failed to fetch user info");
+  }
+
+  return response.json();
+}
+
+export function registerOAuthRoutes(app: Express) {
+  // Web OAuth callback - exchanges code and redirects
+  app.get("/api/oauth/callback", async (req: Request, res: Response) => {
     try {
-      const tokenResponse = await sdk.exchangeCodeForToken(code, state);
-      const userInfo = await sdk.getUserInfo(tokenResponse.accessToken);
+      const code = getQueryParam(req, "code");
+      const state = getQueryParam(req, "state");
+
+      if (!code) {
+        return res.status(400).json({ error: "Missing authorization code" });
+      }
+
+      const redirectUri = `${req.protocol}://${req.get("host")}/api/oauth/callback`;
+      const tokens = await exchangeCodeForTokens(code, redirectUri);
+      const userInfo = await getUserInfo(tokens.access_token);
       const user = await syncUser(userInfo);
 
-      const sessionToken = await sdk.createSessionToken(userInfo.openId!, {
-        name: userInfo.name || "",
-        expiresInMs: ONE_YEAR_MS,
-      });
+      // Set secure session cookie
+      res.cookie(COOKIE_NAME, tokens.access_token, buildCookieOptions());
 
-      const cookieOptions = getSessionCookieOptions(req);
-      res.cookie(COOKIE_NAME, sessionToken, { ...cookieOptions, maxAge: ONE_YEAR_MS });
+      // Redirect to frontend
+      const frontendUrl = state || "http://localhost:8081";
+      res.redirect(frontendUrl);
+    } catch (error) {
+      console.error("[OAuth] Callback error:", error);
+      res.status(500).json({ error: "Authentication failed" });
+    }
+  });
+
+  // Mobile OAuth exchange - returns JSON
+  app.get("/api/oauth/mobile", async (req: Request, res: Response) => {
+    try {
+      const code = getQueryParam(req, "code");
+
+      if (!code) {
+        return res.status(400).json({ error: "Missing authorization code" });
+      }
+
+      const redirectUri = `${req.protocol}://${req.get("host")}/api/oauth/mobile`;
+      const tokens = await exchangeCodeForTokens(code, redirectUri);
+      const userInfo = await getUserInfo(tokens.access_token);
+      const user = await syncUser(userInfo);
 
       res.json({
-        app_session_id: sessionToken,
         user: buildUserResponse(user),
+        token: tokens.access_token,
+        expiresIn: SESSION_EXPIRY_MS / 1000,
       });
     } catch (error) {
-      console.error("[OAuth] Mobile exchange failed", error);
-      res.status(500).json({ error: "OAuth mobile exchange failed" });
+      console.error("[OAuth] Mobile exchange error:", error);
+      res.status(500).json({ error: "Authentication failed" });
     }
   });
 
-  app.post("/api/auth/logout", (req: Request, res: Response) => {
-    const cookieOptions = getSessionCookieOptions(req);
-    res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
-    res.json({ success: true });
-  });
-
-  // Get current authenticated user - works with both cookie (web) and Bearer token (mobile)
+  // Get current user
   app.get("/api/auth/me", async (req: Request, res: Response) => {
     try {
-      const user = await sdk.authenticateRequest(req);
+      // Try cookie first, then Bearer token
+      let token = req.cookies?.[COOKIE_NAME];
+
+      if (!token) {
+        const authHeader = req.headers.authorization;
+        if (authHeader?.startsWith("Bearer ")) {
+          token = authHeader.slice(7);
+        }
+      }
+
+      if (!token) {
+        return res.status(401).json({ error: "Not authenticated" });
+      }
+
+      const userInfo = await getUserInfo(token);
+      const user = await getUserByOpenId(userInfo.sub);
+
+      if (!user) {
+        return res.status(401).json({ error: "User not found" });
+      }
+
       res.json({ user: buildUserResponse(user) });
     } catch (error) {
-      console.error("[Auth] /api/auth/me failed:", error);
-      res.status(401).json({ error: "Not authenticated", user: null });
+      console.error("[Auth] Get user error:", error);
+      res.status(401).json({ error: "Invalid session" });
     }
   });
 
-  // Establish session cookie from Bearer token
-  // Used by iframe preview: frontend receives token via postMessage, then calls this endpoint
-  // to get a proper Set-Cookie response from the backend (3000-xxx domain)
+  // Establish session from Bearer token (for iframe previews)
   app.post("/api/auth/session", async (req: Request, res: Response) => {
     try {
-      // Authenticate using Bearer token from Authorization header
-      const user = await sdk.authenticateRequest(req);
-
-      // Get the token from the Authorization header to set as cookie
-      const authHeader = req.headers.authorization || req.headers.Authorization;
-      if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
-        res.status(400).json({ error: "Bearer token required" });
-        return;
+      const authHeader = req.headers.authorization;
+      if (!authHeader?.startsWith("Bearer ")) {
+        return res.status(401).json({ error: "Missing Bearer token" });
       }
-      const token = authHeader.slice("Bearer ".length).trim();
 
-      // Set cookie for this domain (3000-xxx)
-      const cookieOptions = getSessionCookieOptions(req);
-      res.cookie(COOKIE_NAME, token, { ...cookieOptions, maxAge: ONE_YEAR_MS });
+      const token = authHeader.slice(7);
+      const userInfo = await getUserInfo(token);
+      await syncUser(userInfo);
 
-      res.json({ success: true, user: buildUserResponse(user) });
+      // Set session cookie
+      res.cookie(COOKIE_NAME, token, buildCookieOptions());
+      res.json({ success: true });
     } catch (error) {
-      console.error("[Auth] /api/auth/session failed:", error);
+      console.error("[Auth] Session establishment error:", error);
       res.status(401).json({ error: "Invalid token" });
     }
+  });
+
+  // Logout - clear session
+  app.post("/api/auth/logout", (_req: Request, res: Response) => {
+    res.cookie(COOKIE_NAME, "", { ...buildCookieOptions(-1), maxAge: -1 });
+    res.json({ success: true });
   });
 }

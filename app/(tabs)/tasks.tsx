@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import {
   View,
   Text,
@@ -8,6 +8,7 @@ import {
   StyleSheet,
   Platform,
   Modal,
+  ActivityIndicator,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Haptics from "expo-haptics";
@@ -30,13 +31,50 @@ const STORAGE_KEY = "@yab_tasks";
 
 type FilterType = "all" | "today" | "upcoming" | "completed";
 
+// Date helper functions
+function getStartOfDay(date: Date): Date {
+  const result = new Date(date);
+  result.setHours(0, 0, 0, 0);
+  return result;
+}
+
+function getEndOfDay(date: Date): Date {
+  const result = new Date(date);
+  result.setHours(23, 59, 59, 999);
+  return result;
+}
+
+function isToday(dateStr: string): boolean {
+  const date = new Date(dateStr);
+  const today = getStartOfDay(new Date());
+  const endOfToday = getEndOfDay(new Date());
+  return date >= today && date <= endOfToday;
+}
+
+function isUpcoming(dateStr: string): boolean {
+  const date = new Date(dateStr);
+  const tomorrow = getStartOfDay(new Date());
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  return date >= tomorrow;
+}
+
+function isPastDue(dateStr: string): boolean {
+  const date = new Date(dateStr);
+  const today = getStartOfDay(new Date());
+  return date < today;
+}
+
 export default function TasksScreen() {
   const colors = useColors();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [filter, setFilter] = useState<FilterType>("all");
   const [showAddModal, setShowAddModal] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskDueDate, setNewTaskDueDate] = useState("");
+  const [newTaskPriority, setNewTaskPriority] = useState<Task["priority"]>("medium");
   const [isLoaded, setIsLoaded] = useState(false);
+  const [isDeleting, setIsDeleting] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   // Load tasks from storage
   const loadTasks = useCallback(async () => {
@@ -45,9 +83,9 @@ export default function TasksScreen() {
       if (stored) {
         setTasks(JSON.parse(stored));
       }
-      setIsLoaded(true);
     } catch (error) {
       console.error("Failed to load tasks:", error);
+    } finally {
       setIsLoaded(true);
     }
   }, []);
@@ -62,9 +100,9 @@ export default function TasksScreen() {
   }, []);
 
   // Load tasks on mount
-  useState(() => {
+  useEffect(() => {
     loadTasks();
-  });
+  }, [loadTasks]);
 
   const toggleTask = useCallback(
     (id: string) => {
@@ -78,8 +116,10 @@ export default function TasksScreen() {
     [tasks, saveTasks]
   );
 
-  const addTask = useCallback(() => {
-    if (!newTaskTitle.trim()) return;
+  const addTask = useCallback(async () => {
+    if (!newTaskTitle.trim() || isSaving) return;
+
+    setIsSaving(true);
 
     if (Platform.OS !== "web") {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -89,89 +129,196 @@ export default function TasksScreen() {
       id: Date.now().toString(),
       title: newTaskTitle.trim(),
       completed: false,
-      priority: "medium",
+      priority: newTaskPriority,
+      dueDate: newTaskDueDate || undefined,
       createdAt: new Date().toISOString(),
     };
 
     const updated = [newTask, ...tasks];
     setTasks(updated);
-    saveTasks(updated);
+    await saveTasks(updated);
+
+    // Reset form
     setNewTaskTitle("");
+    setNewTaskDueDate("");
+    setNewTaskPriority("medium");
     setShowAddModal(false);
-  }, [newTaskTitle, tasks, saveTasks]);
+    setIsSaving(false);
+  }, [newTaskTitle, newTaskDueDate, newTaskPriority, tasks, saveTasks, isSaving]);
 
   const deleteTask = useCallback(
-    (id: string) => {
+    async (id: string) => {
+      if (isDeleting) return;
+
+      setIsDeleting(id);
+
       if (Platform.OS !== "web") {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       }
+
       const updated = tasks.filter((t) => t.id !== id);
       setTasks(updated);
-      saveTasks(updated);
+      await saveTasks(updated);
+
+      setIsDeleting(null);
     },
-    [tasks, saveTasks]
+    [tasks, saveTasks, isDeleting]
   );
 
+  // Fixed filtering logic with proper date handling
   const filteredTasks = tasks.filter((task) => {
     switch (filter) {
       case "completed":
         return task.completed;
+
       case "today":
-        return !task.completed; // Simplified - would check actual date
+        // Show incomplete tasks due today OR incomplete tasks without a due date
+        if (task.completed) return false;
+        if (!task.dueDate) return false; // Only show tasks with due dates in "Today"
+        return isToday(task.dueDate) || isPastDue(task.dueDate); // Include overdue
+
       case "upcoming":
-        return !task.completed;
-      default:
+        // Show incomplete tasks due in the future
+        if (task.completed) return false;
+        if (!task.dueDate) return false;
+        return isUpcoming(task.dueDate);
+
+      default: // "all"
         return true;
     }
   });
 
+  // Sort tasks: incomplete first, then by due date, then by creation date
+  const sortedTasks = [...filteredTasks].sort((a, b) => {
+    // Completed tasks go to the bottom
+    if (a.completed !== b.completed) {
+      return a.completed ? 1 : -1;
+    }
+
+    // Sort by due date (tasks with due dates first, earlier dates first)
+    if (a.dueDate && b.dueDate) {
+      return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
+    }
+    if (a.dueDate && !b.dueDate) return -1;
+    if (!a.dueDate && b.dueDate) return 1;
+
+    // Sort by creation date (newer first)
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+
+  const getPriorityColor = (priority: Task["priority"]) => {
+    switch (priority) {
+      case "high":
+        return colors.error;
+      case "medium":
+        return colors.warning ?? colors.primary;
+      case "low":
+        return colors.muted;
+    }
+  };
+
+  const formatDueDate = (dateStr: string) => {
+    const date = new Date(dateStr);
+    const today = new Date();
+
+    if (isToday(dateStr)) {
+      return "Today";
+    }
+
+    if (isPastDue(dateStr)) {
+      return `Overdue: ${date.toLocaleDateString()}`;
+    }
+
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    if (date >= getStartOfDay(tomorrow) && date <= getEndOfDay(tomorrow)) {
+      return "Tomorrow";
+    }
+
+    return date.toLocaleDateString();
+  };
+
   const renderTask = useCallback(
-    ({ item }: { item: Task }) => (
-      <Pressable
-        onPress={() => toggleTask(item.id)}
-        style={({ pressed }) => [
-          styles.taskItem,
-          { backgroundColor: colors.surface, borderColor: colors.border },
-          pressed && { opacity: 0.7 },
-        ]}
-      >
-        <View
-          style={[
-            styles.checkbox,
+    ({ item }: { item: Task }) => {
+      const isCurrentlyDeleting = isDeleting === item.id;
+      const isOverdue = item.dueDate && isPastDue(item.dueDate) && !item.completed;
+
+      return (
+        <Pressable
+          onPress={() => toggleTask(item.id)}
+          disabled={isCurrentlyDeleting}
+          style={({ pressed }) => [
+            styles.taskItem,
             {
-              borderColor: item.completed ? colors.success : colors.border,
-              backgroundColor: item.completed ? colors.success : "transparent",
+              backgroundColor: colors.surface,
+              borderColor: isOverdue ? colors.error : colors.border,
+              borderWidth: isOverdue ? 1.5 : 1,
             },
+            pressed && { opacity: 0.7 },
+            isCurrentlyDeleting && { opacity: 0.5 },
           ]}
         >
-          {item.completed && <IconSymbol name="checkmark" size={14} color="#FFFFFF" />}
-        </View>
-        <View style={styles.taskContent}>
-          <Text
+          <View style={styles.priorityIndicator}>
+            <View
+              style={[
+                styles.priorityDot,
+                { backgroundColor: getPriorityColor(item.priority) },
+              ]}
+            />
+          </View>
+
+          <View
             style={[
-              styles.taskTitle,
-              { color: colors.foreground },
-              item.completed && { textDecorationLine: "line-through", color: colors.muted },
+              styles.checkbox,
+              {
+                borderColor: item.completed ? colors.success : colors.border,
+                backgroundColor: item.completed ? colors.success : "transparent",
+              },
             ]}
           >
-            {item.title}
-          </Text>
-          {item.dueDate && (
-            <Text style={[styles.taskDue, { color: colors.muted }]}>Due: {item.dueDate}</Text>
-          )}
-        </View>
-        <Pressable
-          onPress={() => deleteTask(item.id)}
-          style={({ pressed }) => [styles.deleteButton, pressed && { opacity: 0.5 }]}
-        >
-          <IconSymbol name="trash.fill" size={18} color={colors.error} />
+            {item.completed && <IconSymbol name="checkmark" size={14} color="#FFFFFF" />}
+          </View>
+
+          <View style={styles.taskContent}>
+            <Text
+              style={[
+                styles.taskTitle,
+                { color: colors.foreground },
+                item.completed && { textDecorationLine: "line-through", color: colors.muted },
+              ]}
+            >
+              {item.title}
+            </Text>
+            {item.dueDate && (
+              <Text
+                style={[
+                  styles.taskDue,
+                  { color: isOverdue ? colors.error : colors.muted },
+                ]}
+              >
+                {formatDueDate(item.dueDate)}
+              </Text>
+            )}
+          </View>
+
+          <Pressable
+            onPress={() => deleteTask(item.id)}
+            disabled={isCurrentlyDeleting}
+            style={({ pressed }) => [styles.deleteButton, pressed && { opacity: 0.5 }]}
+          >
+            {isCurrentlyDeleting ? (
+              <ActivityIndicator size="small" color={colors.error} />
+            ) : (
+              <IconSymbol name="trash.fill" size={18} color={colors.error} />
+            )}
+          </Pressable>
         </Pressable>
-      </Pressable>
-    ),
-    [colors, toggleTask, deleteTask]
+      );
+    },
+    [colors, toggleTask, deleteTask, isDeleting]
   );
 
-  const FilterTab = ({ type, label }: { type: FilterType; label: string }) => (
+  const FilterTab = ({ type, label, count }: { type: FilterType; label: string; count?: number }) => (
     <Pressable
       onPress={() => setFilter(type)}
       style={[
@@ -186,9 +333,28 @@ export default function TasksScreen() {
         ]}
       >
         {label}
+        {count !== undefined && count > 0 && ` (${count})`}
       </Text>
     </Pressable>
   );
+
+  // Calculate counts for filter tabs
+  const counts = {
+    all: tasks.length,
+    today: tasks.filter((t) => !t.completed && t.dueDate && (isToday(t.dueDate) || isPastDue(t.dueDate))).length,
+    upcoming: tasks.filter((t) => !t.completed && t.dueDate && isUpcoming(t.dueDate)).length,
+    completed: tasks.filter((t) => t.completed).length,
+  };
+
+  if (!isLoaded) {
+    return (
+      <ScreenContainer edges={["top", "left", "right"]} containerClassName="bg-background">
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color={colors.primary} />
+        </View>
+      </ScreenContainer>
+    );
+  }
 
   return (
     <ScreenContainer edges={["top", "left", "right"]} containerClassName="bg-background">
@@ -209,27 +375,34 @@ export default function TasksScreen() {
 
       {/* Filter Tabs */}
       <View style={styles.filterContainer}>
-        <FilterTab type="all" label="All" />
-        <FilterTab type="today" label="Today" />
-        <FilterTab type="upcoming" label="Upcoming" />
-        <FilterTab type="completed" label="Completed" />
+        <FilterTab type="all" label="All" count={counts.all} />
+        <FilterTab type="today" label="Today" count={counts.today} />
+        <FilterTab type="upcoming" label="Upcoming" count={counts.upcoming} />
+        <FilterTab type="completed" label="Done" count={counts.completed} />
       </View>
 
       {/* Task List */}
       <FlatList
-        data={filteredTasks}
+        data={sortedTasks}
         renderItem={renderTask}
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.listContent}
         showsVerticalScrollIndicator={false}
+        keyboardDismissMode="on-drag"
         ListEmptyComponent={
           <View style={styles.emptyContainer}>
             <IconSymbol name="checkmark.circle.fill" size={48} color={colors.muted} />
             <Text style={[styles.emptyText, { color: colors.muted }]}>
-              {filter === "completed" ? "No completed tasks" : "No tasks yet"}
+              {filter === "completed"
+                ? "No completed tasks"
+                : filter === "today"
+                ? "No tasks due today"
+                : filter === "upcoming"
+                ? "No upcoming tasks"
+                : "No tasks yet"}
             </Text>
             <Text style={[styles.emptySubtext, { color: colors.muted }]}>
-              Tap + to add a new task
+              {filter === "all" ? "Tap + to add a new task" : "Tasks will appear here when added"}
             </Text>
           </View>
         }
@@ -237,14 +410,21 @@ export default function TasksScreen() {
 
       {/* Add Task Modal */}
       <Modal visible={showAddModal} animationType="slide" transparent>
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalContent, { backgroundColor: colors.background }]}>
+        <Pressable
+          style={styles.modalOverlay}
+          onPress={() => !isSaving && setShowAddModal(false)}
+        >
+          <Pressable
+            style={[styles.modalContent, { backgroundColor: colors.background }]}
+            onPress={(e) => e.stopPropagation()}
+          >
             <View style={styles.modalHeader}>
               <Text style={[styles.modalTitle, { color: colors.foreground }]}>New Task</Text>
-              <Pressable onPress={() => setShowAddModal(false)}>
+              <Pressable onPress={() => !isSaving && setShowAddModal(false)} disabled={isSaving}>
                 <IconSymbol name="xmark" size={24} color={colors.muted} />
               </Pressable>
             </View>
+
             <TextInput
               style={[
                 styles.modalInput,
@@ -255,29 +435,85 @@ export default function TasksScreen() {
               value={newTaskTitle}
               onChangeText={setNewTaskTitle}
               autoFocus
-              returnKeyType="done"
-              onSubmitEditing={addTask}
+              returnKeyType="next"
+              editable={!isSaving}
             />
+
+            <TextInput
+              style={[
+                styles.modalInput,
+                { backgroundColor: colors.surface, color: colors.foreground, borderColor: colors.border },
+              ]}
+              placeholder="Due date (YYYY-MM-DD) - optional"
+              placeholderTextColor={colors.muted}
+              value={newTaskDueDate}
+              onChangeText={setNewTaskDueDate}
+              keyboardType="numbers-and-punctuation"
+              editable={!isSaving}
+            />
+
+            {/* Priority selector */}
+            <View style={styles.prioritySelector}>
+              <Text style={[styles.priorityLabel, { color: colors.muted }]}>Priority:</Text>
+              {(["low", "medium", "high"] as const).map((p) => (
+                <Pressable
+                  key={p}
+                  onPress={() => setNewTaskPriority(p)}
+                  disabled={isSaving}
+                  style={[
+                    styles.priorityOption,
+                    {
+                      backgroundColor: newTaskPriority === p ? getPriorityColor(p) : colors.surface,
+                      borderColor: getPriorityColor(p),
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.priorityOptionText,
+                      { color: newTaskPriority === p ? "#FFFFFF" : colors.foreground },
+                    ]}
+                  >
+                    {p.charAt(0).toUpperCase() + p.slice(1)}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+
             <Pressable
               onPress={addTask}
-              disabled={!newTaskTitle.trim()}
+              disabled={!newTaskTitle.trim() || isSaving}
               style={[
                 styles.modalButton,
-                { backgroundColor: newTaskTitle.trim() ? colors.primary : colors.surface },
+                { backgroundColor: newTaskTitle.trim() && !isSaving ? colors.primary : colors.surface },
               ]}
             >
-              <Text style={[styles.modalButtonText, { color: newTaskTitle.trim() ? "#FFFFFF" : colors.muted }]}>
-                Add Task
-              </Text>
+              {isSaving ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text
+                  style={[
+                    styles.modalButtonText,
+                    { color: newTaskTitle.trim() ? "#FFFFFF" : colors.muted },
+                  ]}
+                >
+                  Add Task
+                </Text>
+              )}
             </Pressable>
-          </View>
-        </View>
+          </Pressable>
+        </Pressable>
       </Modal>
     </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
+  loadingContainer: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+  },
   header: {
     flexDirection: "row",
     alignItems: "center",
@@ -304,25 +540,35 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   filterTab: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 16,
   },
   filterTabText: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "500",
   },
   listContent: {
     padding: 16,
     gap: 10,
+    flexGrow: 1,
   },
   taskItem: {
     flexDirection: "row",
     alignItems: "center",
     padding: 14,
     borderRadius: 12,
-    borderWidth: 1,
-    gap: 12,
+    gap: 10,
+  },
+  priorityIndicator: {
+    width: 4,
+    height: "100%",
+    justifyContent: "center",
+  },
+  priorityDot: {
+    width: 4,
+    height: 24,
+    borderRadius: 2,
   },
   checkbox: {
     width: 24,
@@ -345,6 +591,8 @@ const styles = StyleSheet.create({
   },
   deleteButton: {
     padding: 4,
+    minWidth: 30,
+    alignItems: "center",
   },
   emptyContainer: {
     alignItems: "center",
@@ -385,12 +633,34 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     padding: 14,
     fontSize: 16,
+    marginBottom: 12,
+  },
+  prioritySelector: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
     marginBottom: 16,
+  },
+  priorityLabel: {
+    fontSize: 14,
+    fontWeight: "500",
+  },
+  priorityOption: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  priorityOptionText: {
+    fontSize: 13,
+    fontWeight: "500",
   },
   modalButton: {
     borderRadius: 12,
     padding: 16,
     alignItems: "center",
+    minHeight: 52,
+    justifyContent: "center",
   },
   modalButtonText: {
     fontSize: 16,
