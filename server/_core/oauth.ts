@@ -2,11 +2,12 @@ import type { Express, Request, Response } from "express";
 import { ENV } from "./env";
 import { upsertUser, getUserByOpenId } from "../db";
 import type { InsertUser } from "../../drizzle/schema";
+import { sdk } from "./sdk";
+import { COOKIE_NAME } from "../../shared/const";
 
 // Session configuration - security-conscious defaults
 const SESSION_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (not 1 year!)
 const REFRESH_THRESHOLD_MS = 24 * 60 * 60 * 1000; // Refresh if < 1 day left
-const COOKIE_NAME = "yab_session";
 
 interface TokenResponse {
   access_token: string;
@@ -85,7 +86,7 @@ async function exchangeCodeForTokens(code: string, redirectUri: string): Promise
   return response.json();
 }
 
-async function getUserInfo(accessToken: string): Promise<UserInfo> {
+async function getUserInfoFromProvider(accessToken: string): Promise<UserInfo> {
   const response = await fetch(`${ENV.oAuthServerUrl}/oauth/userinfo`, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -100,7 +101,7 @@ async function getUserInfo(accessToken: string): Promise<UserInfo> {
 }
 
 export function registerOAuthRoutes(app: Express) {
-  // Web OAuth callback - exchanges code and redirects
+  // Web OAuth callback - exchanges code, creates a signed JWT session, and redirects
   app.get("/api/oauth/callback", async (req: Request, res: Response) => {
     try {
       const code = getQueryParam(req, "code");
@@ -112,11 +113,16 @@ export function registerOAuthRoutes(app: Express) {
 
       const redirectUri = `${req.protocol}://${req.get("host")}/api/oauth/callback`;
       const tokens = await exchangeCodeForTokens(code, redirectUri);
-      const userInfo = await getUserInfo(tokens.access_token);
-      const user = await syncUser(userInfo);
+      const userInfo = await getUserInfoFromProvider(tokens.access_token);
+      await syncUser(userInfo);
 
-      // Set secure session cookie
-      res.cookie(COOKIE_NAME, tokens.access_token, buildCookieOptions());
+      // Create a signed JWT session (expires in 7 days) stored under shared cookie name
+      const sessionToken = await sdk.signSession(
+        { openId: userInfo.sub, appId: ENV.appId, name: userInfo.name ?? "" },
+        { expiresInMs: SESSION_EXPIRY_MS },
+      );
+
+      res.cookie(COOKIE_NAME, sessionToken, buildCookieOptions());
 
       // Redirect to frontend
       const frontendUrl = state || "http://localhost:8081";
@@ -127,7 +133,7 @@ export function registerOAuthRoutes(app: Express) {
     }
   });
 
-  // Mobile OAuth exchange - returns JSON
+  // Mobile OAuth exchange - returns JSON with signed JWT session token
   app.get("/api/oauth/mobile", async (req: Request, res: Response) => {
     try {
       const code = getQueryParam(req, "code");
@@ -138,12 +144,20 @@ export function registerOAuthRoutes(app: Express) {
 
       const redirectUri = `${req.protocol}://${req.get("host")}/api/oauth/mobile`;
       const tokens = await exchangeCodeForTokens(code, redirectUri);
-      const userInfo = await getUserInfo(tokens.access_token);
+      const userInfo = await getUserInfoFromProvider(tokens.access_token);
       const user = await syncUser(userInfo);
+
+      // Create a signed JWT session (expires in 7 days)
+      const sessionToken = await sdk.signSession(
+        { openId: userInfo.sub, appId: ENV.appId, name: userInfo.name ?? "" },
+        { expiresInMs: SESSION_EXPIRY_MS },
+      );
 
       res.json({
         user: buildUserResponse(user),
-        token: tokens.access_token,
+        token: sessionToken,
+        // app_session_id alias for backward compatibility with native client
+        app_session_id: sessionToken,
         expiresIn: SESSION_EXPIRY_MS / 1000,
       });
     } catch (error) {
@@ -152,7 +166,7 @@ export function registerOAuthRoutes(app: Express) {
     }
   });
 
-  // Get current user
+  // Get current user - also refreshes session proactively if close to expiry
   app.get("/api/auth/me", async (req: Request, res: Response) => {
     try {
       // Try cookie first, then Bearer token
@@ -169,17 +183,59 @@ export function registerOAuthRoutes(app: Express) {
         return res.status(401).json({ error: "Not authenticated" });
       }
 
-      const userInfo = await getUserInfo(token);
-      const user = await getUserByOpenId(userInfo.sub);
+      const result = await sdk.verifySessionWithExpiry(token);
+      if (!result) {
+        return res.status(401).json({ error: "Invalid or expired session" });
+      }
+
+      const { session, expiresAt } = result;
+      const user = await getUserByOpenId(session.openId);
 
       if (!user) {
         return res.status(401).json({ error: "User not found" });
+      }
+
+      // Proactively refresh the session if it is close to expiry
+      const timeUntilExpiry = expiresAt - Date.now();
+      if (timeUntilExpiry > 0 && timeUntilExpiry < REFRESH_THRESHOLD_MS) {
+        const refreshed = await sdk.signSession(
+          { openId: session.openId, appId: session.appId, name: session.name },
+          { expiresInMs: SESSION_EXPIRY_MS },
+        );
+        res.cookie(COOKIE_NAME, refreshed, buildCookieOptions());
       }
 
       res.json({ user: buildUserResponse(user) });
     } catch (error) {
       console.error("[Auth] Get user error:", error);
       res.status(401).json({ error: "Invalid session" });
+    }
+  });
+
+  // Explicitly refresh session token (useful for native clients)
+  app.post("/api/auth/refresh", async (req: Request, res: Response) => {
+    try {
+      const token = req.cookies?.[COOKIE_NAME];
+
+      if (!token) {
+        return res.status(401).json({ error: "Not authenticated" });
+      }
+
+      const session = await sdk.verifySession(token);
+      if (!session) {
+        return res.status(401).json({ error: "Invalid or expired session" });
+      }
+
+      const refreshed = await sdk.signSession(
+        { openId: session.openId, appId: session.appId, name: session.name },
+        { expiresInMs: SESSION_EXPIRY_MS },
+      );
+
+      res.cookie(COOKIE_NAME, refreshed, buildCookieOptions());
+      res.json({ success: true, expiresIn: SESSION_EXPIRY_MS / 1000 });
+    } catch (error) {
+      console.error("[Auth] Refresh error:", error);
+      res.status(401).json({ error: "Session refresh failed" });
     }
   });
 
@@ -191,12 +247,17 @@ export function registerOAuthRoutes(app: Express) {
         return res.status(401).json({ error: "Missing Bearer token" });
       }
 
-      const token = authHeader.slice(7);
-      const userInfo = await getUserInfo(token);
+      const accessToken = authHeader.slice(7);
+      const userInfo = await getUserInfoFromProvider(accessToken);
       await syncUser(userInfo);
 
-      // Set session cookie
-      res.cookie(COOKIE_NAME, token, buildCookieOptions());
+      // Create a signed JWT session
+      const sessionToken = await sdk.signSession(
+        { openId: userInfo.sub, appId: ENV.appId, name: userInfo.name ?? "" },
+        { expiresInMs: SESSION_EXPIRY_MS },
+      );
+
+      res.cookie(COOKIE_NAME, sessionToken, buildCookieOptions());
       res.json({ success: true });
     } catch (error) {
       console.error("[Auth] Session establishment error:", error);

@@ -209,6 +209,32 @@ class SDKServer {
     }
   }
 
+  async verifySessionWithExpiry(
+    cookieValue: string | undefined | null,
+  ): Promise<{ session: { openId: string; appId: string; name: string }; expiresAt: number } | null> {
+    if (!cookieValue) return null;
+
+    try {
+      const secretKey = this.getSessionSecret();
+      const { payload } = await jwtVerify(cookieValue, secretKey, {
+        algorithms: ["HS256"],
+      });
+      const { openId, appId, name, exp } = payload as Record<string, unknown>;
+
+      if (!isNonEmptyString(openId) || !isNonEmptyString(appId) || !isNonEmptyString(name)) {
+        return null;
+      }
+
+      return {
+        session: { openId, appId, name },
+        expiresAt: typeof exp === "number" ? exp * 1000 : 0,
+      };
+    } catch (error) {
+      console.warn("[Auth] Session verification (with expiry) failed", String(error));
+      return null;
+    }
+  }
+
   async getUserInfoWithJwt(jwtToken: string): Promise<GetUserInfoWithJwtResponse> {
     const payload: GetUserInfoWithJwtRequest = {
       jwtToken,
